@@ -31,26 +31,43 @@ COLOR_NARANJA = "#E8561E"
 COLOR_AZUL = "#1F3862"
 COLOR_VERDE = "#2E7D32"
 COLOR_ROJO = "#C0392B"
+COLOR_AMARILLO = "#B7950B"
 COLOR_GRIS = "#6B7280"
-COLOR_PARETO_BARRA = "#4472C4"
 
 ZONAS = ["Norte", "Sur", "Centro", "Periférica"]
+ZONAS_PELIGROSAS = ["Norte", "Periférica"]
 CONDUCTORES = [f"C{str(i).zfill(3)}" for i in range(1, 7)]
-MOTIVOS = ["dato_incorrecto", "negocio_cerrado", "cliente_ausente", "direccion_no_encontrada", "otro"]
-MOTIVOS_PROBS = [0.45, 0.25, 0.15, 0.10, 0.05]
+HORARIOS = ["Mañana", "Tarde", "Tarde-Noche"]
+MOTIVOS = ["zona_peligrosa", "tienda_cerrada", "cliente_inactivo", "otros"]
+MOTIVO_COLORS = {
+    "zona_peligrosa": COLOR_ROJO,
+    "tienda_cerrada": COLOR_NARANJA,
+    "cliente_inactivo": "#F1C40F",
+    "otros": COLOR_GRIS,
+}
+ZONA_COLORS = {"Norte": COLOR_NARANJA, "Sur": COLOR_AZUL, "Centro": COLOR_VERDE, "Periférica": "#8E44AD"}
+
+N_CLIENTES_RECURRENTES = 90
 
 
 # ---------------------------------------------------------------------------
 # GENERACIÓN DE DATOS SINTÉTICOS (Fase 2 - Recopilación, simulada)
 # ---------------------------------------------------------------------------
+def _dias_sin_entrega(rng, size):
+    """Mezcla 75% clientes 'normales' (0-45 días) y 25% en riesgo (46-90 días)."""
+    en_riesgo = rng.random(size) < 0.25
+    dias_bajo = rng.integers(0, 46, size)
+    dias_alto = rng.integers(46, 91, size)
+    return np.where(en_riesgo, dias_alto, dias_bajo)
+
+
 @st.cache_data
 def generar_datos(n_pedidos: int = 800, semilla: int = 42) -> pd.DataFrame:
     """Genera un dataset sintético de pedidos de Hiperstock Cía. Ltda.
 
-    Reproduce, de forma simulada, la estructura de datos descrita en la
-    sección 12.8 del informe (integración de SFE-CRM + hojas de ruta),
-    con una tasa de fallo condicionada a la calidad del dato (RUC y
-    dirección) tal como se documenta en el Gap Analysis del proyecto.
+    Refleja los 3 problemas reales de la empresa: (1) zonas con restricción
+    de acceso por seguridad, (2) tiendas cerradas / cliente ausente, y
+    (3) clientes inactivos que siguen despachándose en la ruta.
     """
     rng = np.random.default_rng(semilla)
 
@@ -60,46 +77,95 @@ def generar_datos(n_pedidos: int = 800, semilla: int = 42) -> pd.DataFrame:
     offsets = rng.integers(0, dias_totales, n_pedidos)
     fechas = fecha_inicio + pd.to_timedelta(offsets, unit="D")
 
-    zona = rng.choice(ZONAS, size=n_pedidos, p=[0.25, 0.25, 0.25, 0.25])
     conductor = rng.choice(CONDUCTORES, size=n_pedidos)
     tipo_cliente = rng.choice(["Nuevo", "Recurrente"], size=n_pedidos, p=[0.40, 0.60])
+    es_nuevo = tipo_cliente == "Nuevo"
 
-    ruc_invalido = rng.random(n_pedidos) < 0.18
-    direccion_incompleta = rng.random(n_pedidos) < 0.22
-    ruc_valido = ~ruc_invalido
-    direccion_completa = ~direccion_incompleta
+    # --- Dimensión cliente: los clientes recurrentes repiten cliente_id (y
+    # por tanto zona, historial e inactividad) a lo largo de sus pedidos;
+    # los nuevos generan un cliente_id propio de un solo pedido. ---
+    pool_recurrentes = [f"CLI-R{str(i).zfill(3)}" for i in range(1, N_CLIENTES_RECURRENTES + 1)]
+    p_historial = [0.45, 0.25, 0.15, 0.08, 0.04, 0.03]  # P(historial>=3) = 15%
 
-    # Lógica de fallo de entrega condicionada a la calidad del dato
-    prob_fallo = np.where(
-        ruc_invalido & direccion_incompleta,
-        0.75,
-        np.where(ruc_invalido | direccion_incompleta, 0.55, 0.12),
+    zona_recurrente = dict(zip(pool_recurrentes, rng.choice(ZONAS, size=len(pool_recurrentes), p=[0.25] * 4)))
+    hist_recurrente = dict(zip(pool_recurrentes, rng.choice([0, 1, 2, 3, 4, 5], size=len(pool_recurrentes), p=p_historial)))
+    dias_recurrente = dict(zip(pool_recurrentes, _dias_sin_entrega(rng, len(pool_recurrentes))))
+
+    n_nuevo = int(es_nuevo.sum())
+    clientes_nuevos = [f"CLI-N{str(i).zfill(4)}" for i in range(1, n_nuevo + 1)]
+    zona_nueva = dict(zip(clientes_nuevos, rng.choice(ZONAS, size=n_nuevo, p=[0.25] * 4)))
+    hist_nuevo = dict(zip(clientes_nuevos, rng.choice([0, 1, 2, 3, 4, 5], size=n_nuevo, p=p_historial)))
+    dias_nuevo = dict(zip(clientes_nuevos, _dias_sin_entrega(rng, n_nuevo)))
+
+    cliente_id = np.empty(n_pedidos, dtype=object)
+    idx_recurrente = np.where(~es_nuevo)[0]
+    idx_nuevo = np.where(es_nuevo)[0]
+    cliente_id[idx_recurrente] = rng.choice(pool_recurrentes, size=len(idx_recurrente))
+    cliente_id[idx_nuevo] = clientes_nuevos
+
+    mapa_zona = {**zona_recurrente, **zona_nueva}
+    mapa_hist = {**hist_recurrente, **hist_nuevo}
+    mapa_dias = {**dias_recurrente, **dias_nuevo}
+
+    zona = np.array([mapa_zona[c] for c in cliente_id])
+    historial_cierres = np.array([mapa_hist[c] for c in cliente_id])
+    dias_sin_entrega_exitosa = np.array([mapa_dias[c] for c in cliente_id])
+    cliente_activo = historial_cierres < 3
+
+    # --- Atributos propios de cada intento de entrega (varían pedido a pedido) ---
+    zona_peligrosa = np.isin(zona, ZONAS_PELIGROSAS) & (rng.random(n_pedidos) < 0.20)
+    horario_visita = rng.choice(HORARIOS, size=n_pedidos, p=[0.35, 0.35, 0.30])
+    intento_numero = rng.choice([1, 2], size=n_pedidos, p=[0.85, 0.15])
+
+    # --- Probabilidad de fallo (prioridad: zona peligrosa > cliente inactivo
+    # > tienda con cierres ocasionales > riesgo base), con ajustes por
+    # horario y por ser un segundo intento.
+    #
+    # Nota de calibración: la población base ("otros"/sin causa especial)
+    # cubre ~60% de los pedidos, por lo que probabilidades altas en las
+    # demás categorías (p. ej. 80%/70% para cliente inactivo) terminan
+    # dominando el Pareto pese a tener menor prevalencia que zona_peligrosa.
+    # Para que el diagrama de Pareto refleje la narrativa real del negocio
+    # (zona_peligrosa como causa #1, según el Problema 1 descrito), se
+    # calibraron estas probabilidades hacia abajo en vez de usar 80%/70%/10%
+    # literales. ---
+    prob_base = np.select(
+        [zona_peligrosa, historial_cierres >= 3, historial_cierres == 2],
+        [0.65, 0.27, 0.20],
+        default=0.04,
     )
+    prob_fallo = prob_base.copy()
+    prob_fallo = np.where(horario_visita == "Tarde-Noche", prob_fallo + 0.15, prob_fallo)
+    prob_fallo = np.where(intento_numero == 2, prob_fallo - 0.20, prob_fallo)
+    prob_fallo = np.clip(prob_fallo, 0.02, 0.97)
+
     entrega_fallida = (rng.random(n_pedidos) < prob_fallo).astype(int)
 
-    # Motivo de fallo: solo aplica a pedidos con entrega fallida
-    motivo_fallo = np.array([None] * n_pedidos, dtype=object)
-    idx_fallidos = np.where(entrega_fallida == 1)[0]
-    motivo_fallo[idx_fallidos] = rng.choice(MOTIVOS, size=len(idx_fallidos), p=MOTIVOS_PROBS)
-
-    # Nota de crédito: 30% de las entregas fallidas
-    nota_credito = np.zeros(n_pedidos, dtype=bool)
-    nota_credito[idx_fallidos] = rng.random(len(idx_fallidos)) < 0.30
+    motivo_fallo_base = np.select(
+        [zona_peligrosa, historial_cierres >= 3, historial_cierres == 2],
+        ["zona_peligrosa", "cliente_inactivo", "tienda_cerrada"],
+        default="otros",
+    )
+    motivo_fallo = np.where(entrega_fallida == 1, motivo_fallo_base, None)
 
     df = pd.DataFrame(
         {
             "numero_pedido": [f"PED-{100000 + i}" for i in range(n_pedidos)],
             "fecha_pedido": fechas,
+            "cliente_id": cliente_id,
             "zona": zona,
             "conductor": conductor,
             "tipo_cliente": tipo_cliente,
-            "cliente_nuevo": tipo_cliente == "Nuevo",
-            "ruc_valido": ruc_valido,
-            "direccion_completa": direccion_completa,
+            "cliente_nuevo": es_nuevo,
+            "zona_peligrosa": zona_peligrosa,
+            "historial_cierres": historial_cierres,
+            "cliente_activo": cliente_activo,
+            "dias_sin_entrega_exitosa": dias_sin_entrega_exitosa,
+            "horario_visita": horario_visita,
+            "intento_numero": intento_numero,
             "entrega_fallida": entrega_fallida,
             "resultado_entrega": np.where(entrega_fallida == 1, "Fallido", "Entregado"),
             "motivo_fallo": motivo_fallo,
-            "nota_credito": nota_credito,
         }
     ).sort_values("fecha_pedido").reset_index(drop=True)
 
@@ -142,9 +208,15 @@ def render_sidebar(df: pd.DataFrame):
     conductor_sel = st.sidebar.multiselect(
         "Conductor", options=CONDUCTORES, default=CONDUCTORES, key="flt_conductor"
     )
+    motivo_sel = st.sidebar.multiselect(
+        "Motivo de fallo", options=MOTIVOS, default=MOTIVOS, key="flt_motivo"
+    )
+    horario_sel = st.sidebar.multiselect(
+        "Horario de visita", options=HORARIOS, default=HORARIOS, key="flt_horario"
+    )
 
     if st.sidebar.button("🔄 Restablecer filtros", use_container_width=True):
-        for k in ["flt_fecha", "flt_zona", "flt_cliente", "flt_conductor"]:
+        for k in ["flt_fecha", "flt_zona", "flt_cliente", "flt_conductor", "flt_motivo", "flt_horario"]:
             st.session_state.pop(k, None)
         st.rerun()
 
@@ -163,6 +235,15 @@ def render_sidebar(df: pd.DataFrame):
         cliente_sel = ["Nuevo", "Recurrente"]
     if not conductor_sel:
         conductor_sel = CONDUCTORES
+    if not motivo_sel:
+        motivo_sel = MOTIVOS
+    if not horario_sel:
+        horario_sel = HORARIOS
+
+    # Las entregas exitosas no tienen motivo_fallo (NaN): el filtro de motivo
+    # solo debe restringir los pedidos FALLIDOS, para no vaciar el resto del
+    # dashboard cuando el usuario deja la selección por defecto (todos).
+    mask_motivo = (df["entrega_fallida"] == 0) | (df["motivo_fallo"].isin(motivo_sel))
 
     mask = (
         (df["fecha_pedido"].dt.date >= f_inicio)
@@ -170,6 +251,8 @@ def render_sidebar(df: pd.DataFrame):
         & (df["zona"].isin(zona_sel))
         & (df["tipo_cliente"].isin(cliente_sel))
         & (df["conductor"].isin(conductor_sel))
+        & mask_motivo
+        & (df["horario_visita"].isin(horario_sel))
     )
     df_filtrado = df.loc[mask].copy()
 
@@ -179,6 +262,8 @@ def render_sidebar(df: pd.DataFrame):
         "zona_sel": zona_sel,
         "cliente_sel": cliente_sel,
         "conductor_sel": conductor_sel,
+        "motivo_sel": motivo_sel,
+        "horario_sel": horario_sel,
     }
     return df_filtrado, filtros
 
@@ -190,12 +275,16 @@ def obtener_periodo_anterior(df: pd.DataFrame, filtros: dict) -> pd.DataFrame:
     f_fin_prev = filtros["f_inicio"] - pd.Timedelta(days=1)
     f_inicio_prev = f_fin_prev - pd.Timedelta(days=duracion - 1)
 
+    mask_motivo = (df["entrega_fallida"] == 0) | (df["motivo_fallo"].isin(filtros["motivo_sel"]))
+
     mask = (
         (df["fecha_pedido"].dt.date >= f_inicio_prev)
         & (df["fecha_pedido"].dt.date <= f_fin_prev)
         & (df["zona"].isin(filtros["zona_sel"]))
         & (df["tipo_cliente"].isin(filtros["cliente_sel"]))
         & (df["conductor"].isin(filtros["conductor_sel"]))
+        & mask_motivo
+        & (df["horario_visita"].isin(filtros["horario_sel"]))
     )
     return df.loc[mask].copy()
 
@@ -204,17 +293,19 @@ def obtener_periodo_anterior(df: pd.DataFrame, filtros: dict) -> pd.DataFrame:
 # KPIs
 # ---------------------------------------------------------------------------
 def calcular_kpis(df: pd.DataFrame) -> dict:
-    """Calcula las métricas clave (KPIs) de calidad de datos y entregas."""
+    """Calcula las métricas clave (KPIs) del nuevo escenario operativo."""
     total = len(df)
     if total == 0:
-        return {"total_pedidos": 0, "tasa_fallo": 0.0, "tasa_ruc_invalido": 0.0,
-                "tasa_direccion_incompleta": 0.0, "notas_credito": 0}
+        return {"total_pedidos": 0, "tasa_fallo": 0.0, "n_zona_peligrosa": 0,
+                "pct_zona_peligrosa": 0.0, "clientes_inactivos": 0, "pedidos_en_vano": 0}
+    n_zona_peligrosa = int(df["zona_peligrosa"].sum())
     return {
         "total_pedidos": total,
         "tasa_fallo": df["entrega_fallida"].mean() * 100,
-        "tasa_ruc_invalido": (~df["ruc_valido"]).mean() * 100,
-        "tasa_direccion_incompleta": (~df["direccion_completa"]).mean() * 100,
-        "notas_credito": int(df["nota_credito"].sum()),
+        "n_zona_peligrosa": n_zona_peligrosa,
+        "pct_zona_peligrosa": n_zona_peligrosa / total * 100,
+        "clientes_inactivos": df.loc[df["dias_sin_entrega_exitosa"] > 60, "cliente_id"].nunique(),
+        "pedidos_en_vano": int(df["motivo_fallo"].isin(["tienda_cerrada", "cliente_inactivo"]).sum()),
     }
 
 
@@ -263,77 +354,84 @@ def render_kpis(kpis: dict, kpis_prev: dict | None = None):
         invertir_bueno=True, color_fondo=color_fallo,
     )
     _tarjeta_kpi(
-        cols[2], "Tasa de RUC Inválidos", f"{kpis['tasa_ruc_invalido']:.1f}%",
-        (kpis["tasa_ruc_invalido"] - prev.get("tasa_ruc_invalido")) if kpis_prev else None,
+        cols[2], "Pedidos en Zonas Peligrosas",
+        f"{kpis['n_zona_peligrosa']:,} ({kpis['pct_zona_peligrosa']:.1f}%)",
+        (kpis["n_zona_peligrosa"] - prev.get("n_zona_peligrosa")) if kpis_prev else None,
         invertir_bueno=True, color_fondo=COLOR_NARANJA,
     )
     _tarjeta_kpi(
-        cols[3], "Tasa de Direcciones Incompletas", f"{kpis['tasa_direccion_incompleta']:.1f}%",
-        (kpis["tasa_direccion_incompleta"] - prev.get("tasa_direccion_incompleta")) if kpis_prev else None,
+        cols[3], "Clientes Inactivos Detectados", f"{kpis['clientes_inactivos']:,}",
+        (kpis["clientes_inactivos"] - prev.get("clientes_inactivos")) if kpis_prev else None,
+        invertir_bueno=True, color_fondo=COLOR_AMARILLO,
+    )
+    _tarjeta_kpi(
+        cols[4], "Pedidos Despachados en Vano", f"{kpis['pedidos_en_vano']:,}",
+        (kpis["pedidos_en_vano"] - prev.get("pedidos_en_vano")) if kpis_prev else None,
         invertir_bueno=True, color_fondo=COLOR_AZUL,
     )
-    _tarjeta_kpi(
-        cols[4], "Notas de Crédito Emitidas", f"{kpis['notas_credito']:,}",
-        (kpis["notas_credito"] - prev.get("notas_credito")) if kpis_prev else None,
-        invertir_bueno=True, color_fondo=COLOR_NARANJA,
-    )
 
 
 # ---------------------------------------------------------------------------
-# PESTAÑA 1 — ANÁLISIS DESCRIPTIVO
+# PESTAÑA 1 — ANÁLISIS POR ZONA Y CONDUCTOR
 # ---------------------------------------------------------------------------
-def render_analisis_descriptivo(df: pd.DataFrame):
-    st.markdown("#### Tasa de entregas fallidas por dimensión operativa")
+def render_analisis_zona_conductor(df: pd.DataFrame):
+    st.markdown("#### ¿Qué zonas y conductores concentran más entregas fallidas?")
     col_izq, col_der = st.columns(2)
+
+    if df.empty:
+        st.info("No hay datos para los filtros seleccionados.")
+        return
 
     with col_izq:
         st.markdown("**Tasa de fallo por zona**")
-        if df.empty:
-            st.info("No hay datos para los filtros seleccionados.")
-        else:
-            tasa_zona = (
-                df.groupby("zona")["entrega_fallida"].mean().reindex(ZONAS).fillna(0).sort_values() * 100
+        tasa_zona = df.groupby("zona")["entrega_fallida"].mean().reindex(ZONAS).fillna(0).sort_values() * 100
+
+        pct_atribuible = {}
+        for z in tasa_zona.index:
+            fallidos_zona = df[(df["zona"] == z) & (df["entrega_fallida"] == 1)]
+            pct_atribuible[z] = (
+                (fallidos_zona["motivo_fallo"] == "zona_peligrosa").mean() * 100 if len(fallidos_zona) > 0 else 0
             )
-            colores = [
-                COLOR_ROJO if v > 35 else (COLOR_NARANJA if v >= 20 else COLOR_VERDE)
-                for v in tasa_zona.values
-            ]
-            fig = go.Figure(
-                go.Bar(
-                    x=tasa_zona.values,
-                    y=tasa_zona.index,
-                    orientation="h",
-                    marker_color=colores,
-                    text=[f"{v:.1f}%" for v in tasa_zona.values],
-                    textposition="outside",
-                )
+
+        colores = [COLOR_ROJO if z in ZONAS_PELIGROSAS else COLOR_AZUL for z in tasa_zona.index]
+        fig = go.Figure(
+            go.Bar(
+                x=tasa_zona.values, y=tasa_zona.index, orientation="h", marker_color=colores,
+                text=[f"{v:.1f}% · {pct_atribuible[z]:.0f}% por zona peligrosa" for z, v in tasa_zona.items()],
+                textposition="outside",
             )
-            fig.update_layout(
-                xaxis_title="Tasa de fallo (%)", yaxis_title="Zona",
-                height=380, margin=dict(l=10, r=10, t=10, b=10),
-            )
-            st.plotly_chart(fig, use_container_width=True)
-            st.caption("🔴 >35% riesgo alto · 🟠 20–35% riesgo medio · 🟢 <20% riesgo bajo")
+        )
+        fig.update_layout(xaxis_title="Tasa de fallo (%)", yaxis_title="Zona",
+                           height=380, margin=dict(l=10, r=10, t=10, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("🔴 Las zonas marcadas en rojo (Norte y Periférica) tienen restricción de acceso por seguridad.")
 
     with col_der:
-        st.markdown("**Tasa de fallo por tipo de cliente y zona**")
-        if df.empty:
-            st.info("No hay datos para los filtros seleccionados.")
-        else:
-            agg = (
-                df.groupby(["zona", "tipo_cliente"])["entrega_fallida"]
-                .mean()
-                .mul(100)
-                .reset_index(name="tasa_fallo")
-            )
-            fig = px.bar(
-                agg, x="zona", y="tasa_fallo", color="tipo_cliente", barmode="group",
-                category_orders={"zona": ZONAS},
-                color_discrete_map={"Nuevo": COLOR_NARANJA, "Recurrente": COLOR_AZUL},
-                labels={"tasa_fallo": "Tasa de fallo (%)", "zona": "Zona", "tipo_cliente": "Tipo de cliente"},
-            )
-            fig.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10), legend_title_text="")
-            st.plotly_chart(fig, use_container_width=True)
+        st.markdown("**Tasa de fallo por conductor y zona**")
+        pivot = (
+            df.pivot_table(index="conductor", columns="zona", values="entrega_fallida", aggfunc="mean", fill_value=0)
+            .reindex(columns=ZONAS) * 100
+        )
+        fig2, ax = plt.subplots(figsize=(5, 4))
+        sns.heatmap(pivot, annot=True, fmt=".0f", cmap="Reds", ax=ax, cbar_kws={"label": "Tasa de fallo (%)"})
+        ax.set_xlabel("Zona")
+        ax.set_ylabel("Conductor")
+        st.pyplot(fig2)
+        plt.close(fig2)
+        st.caption("Los conductores que más evitan zonas peligrosas aparecen con valores altos en Norte/Periférica.")
+
+    st.markdown("---")
+    st.markdown("**¿Los clientes nuevos fallan más que los recurrentes?**")
+    tasa_tipo = (df.groupby("tipo_cliente")["entrega_fallida"].mean() * 100).reindex(["Nuevo", "Recurrente"])
+    fig3 = go.Figure(
+        go.Bar(
+            x=tasa_tipo.index, y=tasa_tipo.values,
+            marker_color=[COLOR_NARANJA, COLOR_AZUL],
+            text=[f"{v:.1f}%" for v in tasa_tipo.values], textposition="outside",
+        )
+    )
+    fig3.update_layout(yaxis_title="Tasa de fallo (%)", height=280, margin=dict(l=10, r=10, t=10, b=10))
+    st.plotly_chart(fig3, use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -349,16 +447,17 @@ def render_pareto(df: pd.DataFrame):
 
     causas = fallidos["motivo_fallo"].value_counts()
     acumulado = causas.cumsum() / causas.sum() * 100
+    colores_barras = [MOTIVO_COLORS.get(c, COLOR_GRIS) for c in causas.index]
 
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     fig.add_trace(
-        go.Bar(x=causas.index, y=causas.values, name="Frecuencia", marker_color=COLOR_PARETO_BARRA),
+        go.Bar(x=causas.index, y=causas.values, name="Frecuencia", marker_color=colores_barras),
         secondary_y=False,
     )
     fig.add_trace(
         go.Scatter(
             x=causas.index, y=acumulado.values, name="% Acumulado",
-            mode="lines+markers", line=dict(color=COLOR_ROJO, width=3), marker=dict(size=8),
+            mode="lines+markers", line=dict(color=COLOR_AZUL, width=3), marker=dict(size=8),
         ),
         secondary_y=True,
     )
@@ -368,6 +467,7 @@ def render_pareto(df: pd.DataFrame):
     fig.update_yaxes(title_text="% acumulado", range=[0, 105], secondary_y=True)
     fig.update_layout(height=440, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.1))
     st.plotly_chart(fig, use_container_width=True)
+    st.caption("🔴 zona_peligrosa · 🟠 tienda_cerrada · 🟡 cliente_inactivo · ⚪ otros")
 
     st.markdown("**Detalle de causas**")
     tabla = pd.DataFrame({
@@ -386,102 +486,114 @@ def render_pareto(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# PESTAÑA 3 — EVOLUCIÓN TEMPORAL
+# PESTAÑA 3 — EVOLUCIÓN TEMPORAL Y HORARIOS
 # ---------------------------------------------------------------------------
 def render_temporal(df: pd.DataFrame):
-    st.markdown("#### Evolución mensual de KPIs")
+    st.markdown("#### Evolución temporal y horarios de mayor riesgo")
     if df.empty:
         st.info("No hay datos para los filtros seleccionados.")
         return
 
-    mensual = (
-        df.groupby("mes")
-        .agg(tasa_fallo=("entrega_fallida", "mean"), tasa_ruc_invalido=("ruc_valido", lambda s: (~s).mean()))
-        .reset_index()
-        .sort_values("mes")
-    )
-    mensual["tasa_fallo"] *= 100
-    mensual["tasa_ruc_invalido"] *= 100
-
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=mensual["mes"], y=mensual["tasa_fallo"], mode="lines+markers",
-                              name="Tasa de fallo", line=dict(color=COLOR_ROJO, width=3)))
-    fig.add_trace(go.Scatter(x=mensual["mes"], y=mensual["tasa_ruc_invalido"], mode="lines+markers",
-                              name="Tasa RUC inválido", line=dict(color=COLOR_AZUL, width=3, dash="dot")))
-    fig.update_layout(
-        yaxis_title="Tasa (%)", xaxis_title="Mes", height=380,
-        margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.15),
-    )
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.markdown("#### Tasa de fallo mensual por conductor")
-    fig2 = make_subplots(rows=2, cols=3, subplot_titles=CONDUCTORES, shared_yaxes=True)
-    for i, cond in enumerate(CONDUCTORES):
-        fila, col = divmod(i, 3)
-        sub = df[df["conductor"] == cond].groupby("mes")["entrega_fallida"].mean().mul(100).reset_index().sort_values("mes")
-        fig2.add_trace(
-            go.Scatter(x=sub["mes"], y=sub["entrega_fallida"], mode="lines+markers",
-                       line=dict(color=COLOR_NARANJA, width=2), showlegend=False),
-            row=fila + 1, col=col + 1,
-        )
-    fig2.update_layout(height=480, margin=dict(l=10, r=10, t=40, b=10))
-    fig2.update_yaxes(title_text="Tasa fallo (%)", col=1)
-    fig2.update_xaxes(tickangle=45)
-    st.plotly_chart(fig2, use_container_width=True)
-
-
-# ---------------------------------------------------------------------------
-# PESTAÑA 4 — CORRELACIÓN Y CALIDAD DEL DATO
-# ---------------------------------------------------------------------------
-def render_correlacion(df: pd.DataFrame):
-    st.markdown("#### Relación entre calidad del dato y resultado de entrega")
     col_izq, col_der = st.columns(2)
 
+    with col_izq:
+        st.markdown("**Tasa de fallo mensual desglosada por motivo principal**")
+        total_mes = df.groupby("mes").size()
+        fig = go.Figure()
+        for motivo in MOTIVOS:
+            conteo_mes = df[df["motivo_fallo"] == motivo].groupby("mes").size()
+            tasa_mes = (conteo_mes / total_mes * 100).reindex(total_mes.index).fillna(0).sort_index()
+            fig.add_trace(go.Scatter(
+                x=tasa_mes.index, y=tasa_mes.values, mode="lines+markers",
+                name=motivo, line=dict(color=MOTIVO_COLORS[motivo], width=2.5),
+            ))
+        fig.update_layout(yaxis_title="Tasa de fallo (%)", xaxis_title="Mes", height=400,
+                           margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.2))
+        st.plotly_chart(fig, use_container_width=True)
+
+    with col_der:
+        st.markdown("**Tasa de fallo por horario de visita**")
+        tasa_horario = (df.groupby("horario_visita")["entrega_fallida"].mean() * 100).reindex(HORARIOS)
+        fig2 = go.Figure(
+            go.Bar(
+                x=tasa_horario.index, y=tasa_horario.values,
+                marker_color=[COLOR_AZUL, COLOR_NARANJA, COLOR_ROJO],
+                text=[f"{v:.1f}%" for v in tasa_horario.values], textposition="outside",
+            )
+        )
+        fig2.update_layout(yaxis_title="Tasa de fallo (%)", height=400, margin=dict(l=10, r=10, t=30, b=10))
+        st.plotly_chart(fig2, use_container_width=True)
+        st.caption("Los horarios de tarde-noche concentran mayor tasa de tiendas cerradas.")
+
+
+# ---------------------------------------------------------------------------
+# PESTAÑA 4 — CLIENTES INACTIVOS
+# ---------------------------------------------------------------------------
+def render_clientes_inactivos(df: pd.DataFrame):
+    st.markdown("#### Clientes inactivos que siguen recibiendo despachos")
+
     if df.empty:
         st.info("No hay datos para los filtros seleccionados.")
         return
 
+    clientes_agg = df.groupby("cliente_id").agg(
+        zona=("zona", "first"),
+        dias_sin_entrega_exitosa=("dias_sin_entrega_exitosa", "max"),
+        historial_cierres=("historial_cierres", "max"),
+        total_pedidos_fallidos=("entrega_fallida", "sum"),
+    ).reset_index()
+
+    n_clientes_inactivos = clientes_agg.loc[clientes_agg["dias_sin_entrega_exitosa"] > 60, "cliente_id"].nunique()
+    mes_actual = df["mes"].max()
+    pedidos_a_inactivos_mes = int(((df["mes"] == mes_actual) & (~df["cliente_activo"])).sum())
+    fallos_totales = int(df["entrega_fallida"].sum())
+    fallos_inactivos = int((df["motivo_fallo"] == "cliente_inactivo").sum())
+    pct_fallos_inactivos = (fallos_inactivos / fallos_totales * 100) if fallos_totales > 0 else 0.0
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("N° de clientes inactivos (>60 días sin entrega)", f"{n_clientes_inactivos:,}")
+    k2.metric(f"Pedidos a clientes inactivos en {mes_actual}", f"{pedidos_a_inactivos_mes:,}")
+    k3.metric("% de fallos atribuibles a clientes inactivos", f"{pct_fallos_inactivos:.1f}%")
+
+    st.markdown("---")
+    col_izq, col_der = st.columns([1.4, 1])
+
     with col_izq:
-        st.markdown("**Mapa de calor de correlación**")
-        vars_calidad = df[["ruc_valido", "direccion_completa", "cliente_nuevo", "entrega_fallida"]].astype(int)
-        corr = vars_calidad.corr()
-        fig, ax = plt.subplots(figsize=(5, 4))
-        sns.heatmap(corr, annot=True, cmap="coolwarm", vmin=-1, vmax=1, ax=ax, fmt=".2f")
-        ax.set_title("Correlación: calidad del dato vs. entrega fallida")
-        st.pyplot(fig)
-        plt.close(fig)
+        st.markdown("**Top 20 clientes con más días sin entrega exitosa**")
+
+        def recomendar(row):
+            if row["dias_sin_entrega_exitosa"] > 90:
+                return "Marcar inactivo"
+            elif row["historial_cierres"] >= 3 and row["dias_sin_entrega_exitosa"] < 90:
+                return "Cambiar horario"
+            else:
+                return "Llamar antes"
+
+        top20 = clientes_agg.sort_values("dias_sin_entrega_exitosa", ascending=False).head(20).copy()
+        top20["recomendacion"] = top20.apply(recomendar, axis=1)
+        tabla = top20.rename(columns={
+            "cliente_id": "Cliente", "zona": "Zona",
+            "dias_sin_entrega_exitosa": "Días sin entrega exitosa",
+            "historial_cierres": "Historial de cierres",
+            "total_pedidos_fallidos": "Pedidos fallidos",
+            "recomendacion": "Recomendación",
+        })
+        st.dataframe(tabla, use_container_width=True, hide_index=True)
 
     with col_der:
-        st.markdown("**% de pedidos con dato correcto vs incorrecto por resultado de entrega**")
-        df_tmp = df.copy()
-        df_tmp["calidad_dato"] = np.where(
-            df_tmp["ruc_valido"] & df_tmp["direccion_completa"], "Dato correcto", "Dato incorrecto"
+        st.markdown("**Días sin entrega vs. historial de cierres**")
+        fig = px.scatter(
+            clientes_agg, x="dias_sin_entrega_exitosa", y="historial_cierres", color="zona",
+            category_orders={"zona": ZONAS}, color_discrete_map=ZONA_COLORS,
+            labels={"dias_sin_entrega_exitosa": "Días sin entrega", "historial_cierres": "Historial de cierres", "zona": "Zona"},
         )
-        agg = (
-            df_tmp.groupby(["resultado_entrega", "calidad_dato"]).size().reset_index(name="n")
-        )
-        agg["pct"] = agg.groupby("resultado_entrega")["n"].transform(lambda s: s / s.sum() * 100)
-        fig = px.bar(
-            agg, x="resultado_entrega", y="pct", color="calidad_dato", barmode="group",
-            color_discrete_map={"Dato correcto": COLOR_VERDE, "Dato incorrecto": COLOR_ROJO},
-            labels={"pct": "% de pedidos", "resultado_entrega": "Resultado de entrega", "calidad_dato": ""},
-        )
-        fig.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.15))
+        fig.add_vline(x=60, line_dash="dash", line_color="gray")
+        fig.update_layout(height=430, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.15))
         st.plotly_chart(fig, use_container_width=True)
-
-        tasa_fallo_ruc_invalido = df.loc[~df["ruc_valido"], "entrega_fallida"].mean()
-        tasa_fallo_ruc_valido = df.loc[df["ruc_valido"], "entrega_fallida"].mean()
-        if tasa_fallo_ruc_valido and tasa_fallo_ruc_valido > 0:
-            veces = tasa_fallo_ruc_invalido / tasa_fallo_ruc_valido
-            st.info(
-                f"📌 Los pedidos con **RUC inválido** tienen **{veces:.1f} veces** más probabilidad "
-                f"de resultar en entrega fallida que los pedidos con RUC válido "
-                f"({tasa_fallo_ruc_invalido*100:.1f}% vs. {tasa_fallo_ruc_valido*100:.1f}%)."
-            )
 
 
 # ---------------------------------------------------------------------------
-# PESTAÑA 5 — MODELO PREDICTIVO
+# PESTAÑA 5 — MODELO PREDICTIVO DE RIESGO
 # ---------------------------------------------------------------------------
 def render_modelo(df: pd.DataFrame):
     st.markdown("#### Modelo predictivo de riesgo de entrega fallida (Regresión Logística)")
@@ -490,7 +602,15 @@ def render_modelo(df: pd.DataFrame):
         st.warning("No hay suficientes datos (o suficiente variedad de clases) en el filtro actual para entrenar el modelo. Ajuste los filtros.")
         return
 
-    features = ["ruc_valido", "direccion_completa", "cliente_nuevo"]
+    df = df.copy()
+    df["horario_manana"] = (df["horario_visita"] == "Mañana").astype(int)
+
+    features = ["zona_peligrosa", "cliente_activo", "historial_cierres", "horario_manana", "intento_numero"]
+    etiquetas_features = {
+        "zona_peligrosa": "Zona peligrosa", "cliente_activo": "Cliente activo",
+        "historial_cierres": "Historial de cierres", "horario_manana": "Horario mañana",
+        "intento_numero": "N° de intento",
+    }
     X = df[features].astype(int)
     y = df["entrega_fallida"]
 
@@ -529,7 +649,7 @@ def render_modelo(df: pd.DataFrame):
 
     with col_der:
         st.markdown("**Importancia de variables (coeficientes)**")
-        coefs = pd.Series(modelo.coef_[0], index=features).sort_values()
+        coefs = pd.Series(modelo.coef_[0], index=features).rename(index=etiquetas_features).sort_values()
         colores = [COLOR_ROJO if c > 0 else COLOR_VERDE for c in coefs.values]
         fig2 = go.Figure(go.Bar(x=coefs.values, y=coefs.index, orientation="h", marker_color=colores))
         fig2.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="Coeficiente")
@@ -539,14 +659,27 @@ def render_modelo(df: pd.DataFrame):
         st.markdown("**Top 15 pedidos con mayor riesgo de fallo**")
         df_riesgo = df.copy()
         df_riesgo["probabilidad_fallo"] = modelo.predict_proba(df_riesgo[features].astype(int))[:, 1]
+
+        def recomendar_predespacho(row):
+            if row["probabilidad_fallo"] > 0.70 and row["zona_peligrosa"]:
+                return "⛔ No despachar — zona peligrosa"
+            elif row["probabilidad_fallo"] > 0.70 and not row["cliente_activo"]:
+                return "📞 Llamar al cliente antes de salir"
+            elif row["probabilidad_fallo"] > 0.50:
+                return "⚠️ Verificar disponibilidad"
+            else:
+                return "✅ Despachar normal"
+
+        df_riesgo["recomendacion_predespacho"] = df_riesgo.apply(recomendar_predespacho, axis=1)
         top15 = df_riesgo.sort_values("probabilidad_fallo", ascending=False).head(15)
         tabla = pd.DataFrame({
-            "Pedido": top15["numero_pedido"],
+            "Cliente": top15["cliente_id"],
             "Zona": top15["zona"],
-            "Conductor": top15["conductor"],
-            "RUC inválido": np.where(~top15["ruc_valido"], "Sí", "No"),
-            "Dirección incompleta": np.where(~top15["direccion_completa"], "Sí", "No"),
+            "Zona peligrosa": np.where(top15["zona_peligrosa"], "Sí", "No"),
+            "Días sin entrega": top15["dias_sin_entrega_exitosa"],
+            "Horario": top15["horario_visita"],
             "Probabilidad de fallo": (top15["probabilidad_fallo"] * 100).round(1).astype(str) + "%",
+            "Recomendación pre-despacho": top15["recomendacion_predespacho"],
         })
         st.dataframe(tabla, use_container_width=True, hide_index=True)
 
@@ -569,22 +702,26 @@ def render_datos(df: pd.DataFrame):
 
     with col_der:
         st.markdown("**Resumen estadístico**")
-        cols_numericas = ["ruc_valido", "direccion_completa", "cliente_nuevo", "entrega_fallida", "nota_credito"]
-        st.dataframe(df[cols_numericas].astype(int).describe().round(2), use_container_width=True)
+        cols_numericas = [
+            "zona_peligrosa", "cliente_activo", "historial_cierres",
+            "dias_sin_entrega_exitosa", "intento_numero", "entrega_fallida",
+        ]
+        st.dataframe(df[cols_numericas].astype(float).describe().round(2), use_container_width=True)
 
         st.markdown(
             """
 **Flujo de análisis aplicado (Fase 3 MIKE2.0):**
 
-1. **Definición** — objetivo: reducir la tasa de entregas fallidas y notas de
-   crédito por error de datos, identificando sus causas principales.
-2. **Recopilación** — integración simulada de pedidos/facturación (SFE-CRM) y
-   hojas de ruta (zona, conductor, resultado de entrega).
-3. **Limpieza y filtrado** — estandarización de RUC y dirección, marcado de
-   datos incompletos, filtrado a los últimos 12 meses.
-4. **Procesamiento** — análisis descriptivo, diagrama de Pareto de causas,
-   correlación calidad-de-dato vs. entrega fallida, y modelo predictivo
-   (regresión logística) de riesgo de fallo antes del despacho.
+1. **Definición** — objetivo: reducir las entregas fallidas y los viajes en
+   vano causados por zonas de acceso restringido, tiendas cerradas y
+   clientes inactivos que permanecen en la ruta.
+2. **Recopilación** — integración simulada de pedidos/facturación (SFE-CRM),
+   hojas de ruta (zona, conductor, horario, intento) e historial de cliente.
+3. **Limpieza y filtrado** — estandarización de zona e historial de cierres,
+   marcado de clientes inactivos, filtrado a los últimos 12 meses.
+4. **Procesamiento** — análisis por zona y conductor, diagrama de Pareto de
+   causas, evolución temporal por horario, seguimiento de clientes inactivos
+   y modelo predictivo (regresión logística) de riesgo antes del despacho.
 5. **Documentación** — los hallazgos alimentan el log de no conformidades,
    el Comité de Gobierno de Datos y el informe ejecutivo mensual.
             """
@@ -623,22 +760,22 @@ def main():
 
     # --- Sección 3: Pestañas del análisis ---
     tabs = st.tabs([
-        "📊 Análisis Descriptivo",
+        "📊 Análisis por Zona y Conductor",
         "🔍 Análisis de Causas (Pareto)",
         "📈 Evolución Temporal",
-        "🔗 Correlación y Calidad del Dato",
+        "👥 Clientes Inactivos",
         "🤖 Modelo Predictivo",
         "📋 Datos y Código",
     ])
 
     with tabs[0]:
-        render_analisis_descriptivo(df_filtrado)
+        render_analisis_zona_conductor(df_filtrado)
     with tabs[1]:
         render_pareto(df_filtrado)
     with tabs[2]:
         render_temporal(df_filtrado)
     with tabs[3]:
-        render_correlacion(df_filtrado)
+        render_clientes_inactivos(df_filtrado)
     with tabs[4]:
         render_modelo(df_filtrado)
     with tabs[5]:
