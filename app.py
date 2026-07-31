@@ -47,7 +47,42 @@ MOTIVO_COLORS = {
 }
 ZONA_COLORS = {"Norte": COLOR_NARANJA, "Sur": COLOR_AZUL, "Centro": COLOR_VERDE, "Periférica": "#8E44AD"}
 
+# Tintes muy claros de cada color de marca, usados como fondo de las tarjetas KPI
+TINTE_AZUL = "#EAF0F7"
+TINTE_NARANJA = "#FDF0EA"
+TINTE_AMARILLO = "#FBF3DD"
+TINTE_ROJO = "#FBEAE8"
+TINTE_VERDE = "#E9F7EE"
+TINTE_GRIS = "#F3F4F6"
+
+DIAS_SEMANA_ES = {0: "Lunes", 1: "Martes", 2: "Miércoles", 3: "Jueves", 4: "Viernes", 5: "Sábado", 6: "Domingo"}
+ORDEN_DIAS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+
 N_CLIENTES_RECURRENTES = 90
+
+# Preguntas analíticas que responde el dashboard y en qué pestaña se abordan
+PREGUNTAS_ANALITICAS = [
+    ("¿Qué zonas de reparto concentran la mayor tasa de entregas fallidas y cuáles se deben a peligrosidad del sector?",
+     "📊 Análisis por Zona y Conductor"),
+    ("¿Qué conductores evitan con mayor frecuencia ciertas zonas y en qué horarios ocurre esto?",
+     "📊 Análisis por Zona y Conductor · 📈 Evolución Temporal"),
+    ("¿Qué clientes presentan historial repetido de \"tienda cerrada\" o \"dueño ausente\" y deberían marcarse como inactivos en la base de datos?",
+     "👥 Clientes Inactivos"),
+    ("¿Cuántos pedidos se despachan mensualmente hacia clientes que llevan más de 60 días sin recibir una entrega exitosa?",
+     "👥 Clientes Inactivos (KPI superior)"),
+    ("¿Cuánto tiempo y combustible se pierde en rutas con clientes inactivos o de difícil acceso?",
+     "KPI \"Pedidos Despachados en Vano\" · 👥 Clientes Inactivos"),
+    ("¿En qué días de la semana y franjas horarias hay mayor tasa de \"tienda cerrada\"? (para optimizar el horario de visita)",
+     "📈 Evolución Temporal"),
+    ("¿Los clientes nuevos presentan mayor tasa de entrega fallida que los clientes recurrentes?",
+     "📊 Análisis por Zona y Conductor (gráfico inferior)"),
+    ("¿Existe relación entre la zona de peligrosidad y el conductor asignado a esa ruta?",
+     "📊 Análisis por Zona y Conductor (mapa de calor)"),
+    ("¿Es posible anticipar, antes del despacho, qué pedidos tienen mayor riesgo de entrega fallida según la zona, el historial del cliente y el horario?",
+     "🤖 Modelo Predictivo"),
+    ("¿Ha disminuido la tasa de entregas fallidas en zonas donde se cambiaron los horarios de visita o se asignaron conductores distintos?",
+     "📈 Evolución Temporal (filtrando por conductor/horario en la barra lateral)"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +205,7 @@ def generar_datos(n_pedidos: int = 800, semilla: int = 42) -> pd.DataFrame:
     ).sort_values("fecha_pedido").reset_index(drop=True)
 
     df["mes"] = df["fecha_pedido"].dt.to_period("M").astype(str)
+    df["dia_semana"] = df["fecha_pedido"].dt.dayofweek.map(DIAS_SEMANA_ES)
     return df
 
 
@@ -181,9 +217,10 @@ def render_sidebar(df: pd.DataFrame):
     el DataFrame filtrado junto con la ventana de fechas seleccionada."""
     st.sidebar.markdown(
         f"""
-        <div style="background-color:{COLOR_AZUL}; padding:14px; border-radius:8px; margin-bottom:14px;">
-            <h3 style="color:white; margin:0; font-size:1.05rem;">📦 Dashboard de Calidad de Datos</h3>
-            <p style="color:#D8DEE9; margin:0; font-size:0.85rem;">Hiperstock Cía. Ltda.</p>
+        <div style="background-color:{TINTE_NARANJA}; border:1px solid #EAD9CE; border-left:5px solid {COLOR_NARANJA};
+                    padding:14px; border-radius:8px; margin-bottom:14px;">
+            <h3 style="color:{COLOR_AZUL}; margin:0; font-size:1.05rem;">📦 Dashboard de Calidad de Datos</h3>
+            <p style="color:#6B7280; margin:0; font-size:0.85rem;">Hiperstock Cía. Ltda.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -309,26 +346,28 @@ def calcular_kpis(df: pd.DataFrame) -> dict:
     }
 
 
-def _tarjeta_kpi(col, titulo, valor_str, delta, invertir_bueno, color_fondo):
-    """Renderiza una tarjeta KPI con HTML/CSS inline (fondo coloreado)."""
+def _tarjeta_kpi(col, titulo, valor_str, delta, invertir_bueno, color_acento, color_fondo="#FFFFFF"):
+    """Renderiza una tarjeta KPI clara: fondo blanco/tinte suave, borde de
+    acento coloreado y texto oscuro (diseño profesional, alto contraste)."""
     if delta is None:
-        delta_html = '<span style="color:#D8DEE9; font-size:0.8rem;">sin período previo</span>'
+        delta_html = '<span style="color:#9CA3AF; font-size:0.8rem;">sin período previo</span>'
     else:
         sube = delta > 0
         # Si "invertir_bueno" es True, subir es malo (rojo) y bajar es bueno (verde)
         if invertir_bueno:
-            color_delta = "#FF6B6B" if sube else "#7CE38B"
+            color_delta = "#C0392B" if sube else "#1E8449"
         else:
-            color_delta = "#7CE38B" if sube else "#FF6B6B"
+            color_delta = "#1E8449" if sube else "#C0392B"
         flecha = "▲" if sube else ("▼" if delta < 0 else "►")
         delta_html = f'<span style="color:{color_delta}; font-size:0.85rem; font-weight:600;">{flecha} {abs(delta):.1f}</span>'
 
     with col:
         st.markdown(
             f"""
-            <div style="background-color:{color_fondo}; padding:16px 12px; border-radius:10px; min-height:118px;">
-                <p style="color:#E5E7EB; margin:0; font-size:0.8rem; font-weight:500;">{titulo}</p>
-                <p style="color:white; margin:4px 0 2px 0; font-size:1.7rem; font-weight:700;">{valor_str}</p>
+            <div style="background-color:{color_fondo}; border:1px solid #E5E7EB; border-left:5px solid {color_acento};
+                        padding:16px 14px; border-radius:8px; min-height:118px; box-shadow:0 1px 2px rgba(0,0,0,0.05);">
+                <p style="color:#6B7280; margin:0; font-size:0.78rem; font-weight:600; text-transform:uppercase; letter-spacing:0.02em;">{titulo}</p>
+                <p style="color:{COLOR_AZUL}; margin:6px 0 4px 0; font-size:1.75rem; font-weight:700;">{valor_str}</p>
                 {delta_html}
             </div>
             """,
@@ -341,34 +380,56 @@ def render_kpis(kpis: dict, kpis_prev: dict | None = None):
     cols = st.columns(5)
     prev = kpis_prev or {}
 
-    color_fallo = COLOR_ROJO if kpis["tasa_fallo"] > 25 else COLOR_VERDE
+    fallo_alto = kpis["tasa_fallo"] > 25
+    color_fallo_acento = COLOR_ROJO if fallo_alto else COLOR_VERDE
+    color_fallo_fondo = TINTE_ROJO if fallo_alto else TINTE_VERDE
 
     _tarjeta_kpi(
         cols[0], "Total Pedidos", f"{kpis['total_pedidos']:,}",
         (kpis["total_pedidos"] - prev.get("total_pedidos")) if kpis_prev else None,
-        invertir_bueno=False, color_fondo=COLOR_AZUL,
+        invertir_bueno=False, color_acento=COLOR_AZUL, color_fondo=TINTE_AZUL,
     )
     _tarjeta_kpi(
         cols[1], "Tasa de Entregas Fallidas", f"{kpis['tasa_fallo']:.1f}%",
         (kpis["tasa_fallo"] - prev.get("tasa_fallo")) if kpis_prev else None,
-        invertir_bueno=True, color_fondo=color_fallo,
+        invertir_bueno=True, color_acento=color_fallo_acento, color_fondo=color_fallo_fondo,
     )
     _tarjeta_kpi(
         cols[2], "Pedidos en Zonas Peligrosas",
         f"{kpis['n_zona_peligrosa']:,} ({kpis['pct_zona_peligrosa']:.1f}%)",
         (kpis["n_zona_peligrosa"] - prev.get("n_zona_peligrosa")) if kpis_prev else None,
-        invertir_bueno=True, color_fondo=COLOR_NARANJA,
+        invertir_bueno=True, color_acento=COLOR_NARANJA, color_fondo=TINTE_NARANJA,
     )
     _tarjeta_kpi(
         cols[3], "Clientes Inactivos Detectados", f"{kpis['clientes_inactivos']:,}",
         (kpis["clientes_inactivos"] - prev.get("clientes_inactivos")) if kpis_prev else None,
-        invertir_bueno=True, color_fondo=COLOR_AMARILLO,
+        invertir_bueno=True, color_acento=COLOR_AMARILLO, color_fondo=TINTE_AMARILLO,
     )
     _tarjeta_kpi(
         cols[4], "Pedidos Despachados en Vano", f"{kpis['pedidos_en_vano']:,}",
         (kpis["pedidos_en_vano"] - prev.get("pedidos_en_vano")) if kpis_prev else None,
-        invertir_bueno=True, color_fondo=COLOR_AZUL,
+        invertir_bueno=True, color_acento=COLOR_GRIS, color_fondo=TINTE_GRIS,
     )
+
+
+# ---------------------------------------------------------------------------
+# SECCIÓN DE INFORMACIÓN — PREGUNTAS ANALÍTICAS
+# ---------------------------------------------------------------------------
+def render_preguntas():
+    """Muestra, en un panel plegable, las preguntas analíticas que responde
+    el dashboard y en qué pestaña se aborda cada una."""
+    with st.expander("📋 Preguntas analíticas que responde este dashboard", expanded=False):
+        for i, (pregunta, ubicacion) in enumerate(PREGUNTAS_ANALITICAS, start=1):
+            st.markdown(
+                f"""
+                <div style="padding:10px 12px; border-radius:6px; background-color:#FAFAFA;
+                            border:1px solid #EEEEEE; margin-bottom:8px;">
+                    <p style="margin:0; color:{COLOR_AZUL}; font-weight:600; font-size:0.92rem;">{i}. {pregunta}</p>
+                    <p style="margin:4px 0 0 0; color:#6B7280; font-size:0.82rem;">→ Se responde en: {ubicacion}</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +585,19 @@ def render_temporal(df: pd.DataFrame):
         fig2.update_layout(yaxis_title="Tasa de fallo (%)", height=400, margin=dict(l=10, r=10, t=30, b=10))
         st.plotly_chart(fig2, use_container_width=True)
         st.caption("Los horarios de tarde-noche concentran mayor tasa de tiendas cerradas.")
+
+    st.markdown("---")
+    st.markdown("**Tasa de 'tienda cerrada' por día de la semana**")
+    total_dia = df.groupby("dia_semana").size().reindex(ORDEN_DIAS).fillna(0)
+    tienda_cerrada_dia = df[df["motivo_fallo"] == "tienda_cerrada"].groupby("dia_semana").size().reindex(ORDEN_DIAS).fillna(0)
+    tasa_dia = np.where(total_dia > 0, tienda_cerrada_dia / total_dia * 100, 0)
+    fig3 = go.Figure(
+        go.Bar(x=ORDEN_DIAS, y=tasa_dia, marker_color=COLOR_NARANJA,
+               text=[f"{v:.1f}%" for v in tasa_dia], textposition="outside")
+    )
+    fig3.update_layout(yaxis_title="Tasa de 'tienda cerrada' (%)", height=320, margin=dict(l=10, r=10, t=10, b=10))
+    st.plotly_chart(fig3, use_container_width=True)
+    st.caption("Permite identificar qué días conviene evitar o priorizar para optimizar el horario de visita.")
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +825,9 @@ def main():
         unsafe_allow_html=True,
     )
     st.divider()
+
+    render_preguntas()
+    st.write("")
 
     # --- Sección 2: KPIs ---
     kpis_actuales = calcular_kpis(df_filtrado)
